@@ -120,11 +120,29 @@ fn parenthesized(t: &str) -> Option<String> {
     Some(format!("{currency}{}{percent}", body.trim()))
 }
 
+/// The currency signs read before a number, with their formats for whole numbers and for others.
+const CURRENCIES: [(char, &str, &str); 6] = [
+    ('$', "\"$\"#,##0", "\"$\"#,##0.00"),
+    ('৳', "\"৳\"#,##0", "\"৳\"#,##0.00"),
+    ('₹', "\"₹\"#,##0", "\"₹\"#,##0.00"),
+    ('€', "\"€\"#,##0", "\"€\"#,##0.00"),
+    ('£', "\"£\"#,##0", "\"£\"#,##0.00"),
+    ('¥', "\"¥\"#,##0", "\"¥\"#,##0.00"),
+];
+
+/// Whether `groups`, a whole number cut at its commas, is grouped by thousands (`1,234,567`) or
+/// by lakhs (`12,34,567`).
+fn well_grouped(groups: &[&str]) -> bool {
+    let [first, middle @ .., last] = groups else { return false };
+    let grouped = |size: usize| (1..=size).contains(&first.len()) && middle.iter().all(|g| g.len() == size);
+    last.len() == 3 && (grouped(3) || grouped(2))
+}
+
 /// Signs, currency, thousands separators, percent, exponent.
 fn parse_plain(t: &str) -> Option<(f64, Option<&'static str>)> {
     let mut s = t;
     let mut neg = false;
-    let mut currency = false;
+    let mut currency = None;
     let mut percent = false;
     if let Some(r) = s.strip_prefix('-') {
         neg = true;
@@ -132,8 +150,8 @@ fn parse_plain(t: &str) -> Option<(f64, Option<&'static str>)> {
     } else if let Some(r) = s.strip_prefix('+') {
         s = r.trim_start();
     }
-    if let Some(r) = s.strip_prefix('$') {
-        currency = true;
+    if let Some((r, formats)) = CURRENCIES.iter().find_map(|(sign, whole, other)| Some((s.strip_prefix(*sign)?, (*whole, *other)))) {
+        currency = Some(formats);
         s = r.trim_start();
         if !neg && let Some(r2) = s.strip_prefix('-') {
             neg = true;
@@ -145,16 +163,14 @@ fn parse_plain(t: &str) -> Option<(f64, Option<&'static str>)> {
         s = r.trim_end();
     }
     // Excel reads `$5` and `5%` but not `$5%`.
-    if s.is_empty() || currency && percent {
+    if s.is_empty() || currency.is_some() && percent {
         return None;
     }
     let has_sep = s.contains(',');
     let digits: String = if has_sep {
-        // Thousands separators must be in groups of three before the decimal point.
         let (int, frac) = s.split_once('.').map_or((s, None), |(a, b)| (a, Some(b)));
         let groups: Vec<&str> = int.split(',').collect();
-        let first = groups.first()?;
-        if first.is_empty() || first.len() > 3 || groups.iter().skip(1).any(|g| g.len() != 3) {
+        if !well_grouped(&groups) {
             return None;
         }
         let mut d = groups.concat();
@@ -184,8 +200,8 @@ fn parse_plain(t: &str) -> Option<(f64, Option<&'static str>)> {
     if neg {
         n = -n;
     }
-    let fmt = if currency {
-        Some(if digits.contains('.') { "\"$\"#,##0.00" } else { "\"$\"#,##0" })
+    let fmt = if let Some((whole, other)) = currency {
+        Some(if digits.contains('.') { other } else { whole })
     } else if percent {
         Some(if digits.contains('.') { "0.00%" } else { "0%" })
     } else if sci {
@@ -406,6 +422,17 @@ mod tests {
 
     fn p(s: &str) -> Parsed {
         parse_input(s, DateSystem::D1900)
+    }
+
+    #[test]
+    fn taka_and_lakhs_are_numbers() {
+        assert_eq!(p("৳500"), Parsed { value: Value::number(500.0), format: Some("\"৳\"#,##0") });
+        assert_eq!(p("-৳ 1,500.50").value, Value::number(-1500.5));
+        assert_eq!(p("৳1,00,000").value, Value::number(100_000.0));
+        assert_eq!(p("12,34,567").value, Value::number(1_234_567.0));
+        for text in ["1,00", "1,00,00", "123,45,678", "৳", "৳5%"] {
+            assert_eq!(p(text).value, Value::text(text), "{text}");
+        }
     }
 
     /// #2163: digits too many for a finite number don't make one (∞/∞ was NaN).
