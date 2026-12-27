@@ -29,6 +29,7 @@ mod layout;
 mod objects;
 mod text;
 
+pub(crate) use draw::cell_look;
 use draw::{Block, PrintedBlock, draw_block, draw_block_links, draw_headings, make_block, printed_target};
 use header_footer::draw_header_footer;
 pub use header_footer::{

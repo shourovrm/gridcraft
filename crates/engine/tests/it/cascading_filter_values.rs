@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use gridcraft_engine::{
     Session,
-    cmd::data::{filter_selection, filter_values},
+    cmd::data::{filter_colors, filter_selection, filter_values},
     core::{CellRef, Value},
     model::{Cell, Color, FilterCriterion, PyCode},
 };
@@ -426,4 +426,24 @@ fn large_values_criteria_preserve_unicode_case_and_blank_matching() {
     let mut expected: Vec<_> = (1..=5_000).map(|n| (n.to_string(), true)).collect();
     expected.extend([("blank row".into(), true), ("unicode case folded".into(), true), ("unicode exact".into(), true)]);
     assert_eq!(choices, expected);
+}
+
+#[test]
+fn a_color_filter_goes_by_the_colors_shown() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Amount"], [5], [50], [500]]})).unwrap();
+    s.execute("home.fillColor", json!({"range": "A2", "color": "#FF0000"})).unwrap();
+    let rule = json!({"type": "cellIs", "operator": "greater", "value": 100, "style": {"fill": "#FF0000", "font": {"color": "#0000FF"}}});
+    s.execute("home.conditionalFormat", json!({"range": "A2:A4", "rule": rule})).unwrap();
+    s.execute("data.filter", json!({"range": "A1:A4"})).unwrap();
+    let mut hidden = |params| {
+        s.execute("data.filterBy", params).unwrap();
+        let sh = s.doc().unwrap().wb.active().unwrap();
+        (1..4).filter(|row| sh.is_row_hidden(*row)).collect::<Vec<_>>()
+    };
+    assert_eq!(hidden(json!({"column": "A", "fillColor": "#FF0000"})), [2]);
+    assert_eq!(hidden(json!({"column": "A", "fillColor": "none"})), [1, 3]);
+    assert_eq!(hidden(json!({"column": "A", "fontColor": "#0000FF"})), [1, 2]);
+    assert_eq!(filter_colors(&s.doc().unwrap().wb, 0, 0).len(), 3);
 }

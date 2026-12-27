@@ -151,6 +151,10 @@ fn install_filter(s: &mut Session, p: &Json) -> Result<Json> {
     })
 }
 
+fn filter_color(p: &Json, key: &str) -> Result<gridcraft_model::Color> {
+    crate::cmd::format::color_param(p.get(key)).ok_or_else(|| bad("data.filterBy", format!("invalid `{key}`")))
+}
+
 /// Applies, updates, or clears an AutoFilter criterion on a column.
 pub(super) fn filter_by(s: &mut Session, p: &Json) -> Result<Json> {
     let sheet = s.doc()?.wb.active_sheet();
@@ -200,6 +204,10 @@ pub(super) fn filter_by(s: &mut Session, p: &Json) -> Result<Json> {
             percent: t.get("percent").and_then(Json::as_bool).unwrap_or(false),
             count: t.get("count").and_then(Json::as_u64).unwrap_or(10) as u32,
         })
+    } else if p.get("fillColor").is_some() {
+        Some(FilterCriterion::FillColor(filter_color(p, "fillColor")?))
+    } else if p.get("fontColor").is_some() {
+        Some(FilterCriterion::FontColor(filter_color(p, "fontColor")?))
     } else {
         bool_param(p, "aboveAverage").map(FilterCriterion::AboveAverage)
     };
@@ -429,6 +437,32 @@ fn table_filter_range(t: &gridcraft_model::Table) -> Option<RangeRef> {
     (end_row >= t.range.start.row).then(|| RangeRef::new(t.range.start, CellRef::new(end_row, t.range.end.col)))
 }
 
+/// The colours a cell shows, its table style and conditional formats applied. `None` is no fill, or
+/// the automatic text colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShownColors {
+    pub fill: Option<[u8; 3]>,
+    pub font: Option<[u8; 3]>,
+}
+
+/// The colours shown below the header of `range` in column `col`, by row.
+fn shown_colors(wb: &Workbook, sheet: usize, sh: &Sheet, range: RangeRef, col: u32) -> Vec<(u32, ShownColors)> {
+    let mut cf = crate::cf::CfCache::new();
+    let rows = range.start.row.saturating_add(1)..=range.end.row;
+    rows.map(|row| {
+        let look = crate::cmd::print::cell_look(wb, sheet, sh, CellRef::new(row, col), &mut cf);
+        (row, ShownColors { fill: look.fill, font: look.style.font.color.resolve(&wb.theme) })
+    })
+    .collect()
+}
+
+/// The colours to filter column `col` of the sheet's AutoFilter by, one entry per row.
+pub fn filter_colors(wb: &Workbook, sheet: usize, col: u32) -> Vec<ShownColors> {
+    let Some(sh) = wb.sheet(sheet) else { return vec![] };
+    let Some(af) = &sh.autofilter else { return vec![] };
+    shown_colors(wb, sheet, sh, af.range, col).into_iter().map(|(_, colors)| colors).collect()
+}
+
 /// Precomputed per-criterion stats, blank flags, and lowercased value sets for evaluating a filter over rows.
 struct PreparedFilter<'a> {
     range: RangeRef,
@@ -436,11 +470,13 @@ struct PreparedFilter<'a> {
     criterion_blanks: Vec<bool>,
     criterion_values: HashMap<usize, HashSet<String>>,
     col_stats: HashMap<usize, (Option<f64>, f64)>,
+    /// The rows whose cell shows a colour criterion's colour.
+    color_rows: HashMap<usize, HashSet<u32>>,
 }
 
 impl<'a> PreparedFilter<'a> {
     /// Precomputes blank flags, value lookup sets, Top10 thresholds, and column averages once before evaluating rows.
-    fn new(sh: &Sheet, af_range: RangeRef, criteria: &'a [(u32, FilterCriterion)]) -> Self {
+    fn new(wb: &Workbook, sheet: usize, sh: &Sheet, af_range: RangeRef, criteria: &'a [(u32, FilterCriterion)]) -> Self {
         let range = RangeRef::new(af_range.start, CellRef::new(af_range.end.row.min(gridcraft_core::MAX_ROWS - 1), af_range.end.col));
         let criterion_blanks = criteria
             .iter()
@@ -478,7 +514,16 @@ impl<'a> PreparedFilter<'a> {
                 col_stats.insert(i, (thr, avg));
             }
         }
-        Self { range, criteria, criterion_blanks, criterion_values, col_stats }
+        let mut color_rows = HashMap::new();
+        for (i, (off, c)) in criteria.iter().enumerate() {
+            let (FilterCriterion::FillColor(color) | FilterCriterion::FontColor(color)) = c else { continue };
+            let Some(col) = range.start.col.checked_add(*off) else { continue };
+            let wanted = color.resolve(&wb.theme);
+            let shown = shown_colors(wb, sheet, sh, range, col).into_iter();
+            let matching = shown.filter(|(_, colors)| wanted == if matches!(c, FilterCriterion::FillColor(_)) { colors.fill } else { colors.font });
+            color_rows.insert(i, matching.map(|(row, _)| row).collect());
+        }
+        Self { range, criteria, criterion_blanks, criterion_values, col_stats, color_rows }
     }
 
     /// Evaluates a single criterion `(i, off, crit)` on `row`.
@@ -561,8 +606,7 @@ impl<'a> PreparedFilter<'a> {
                 }
                 _ => false,
             },
-            FilterCriterion::FillColor(col) => wb.styles.get(sh.style_id(c)).fill.fg == *col,
-            FilterCriterion::FontColor(col) => wb.styles.get(sh.style_id(c)).font.color == *col,
+            FilterCriterion::FillColor(_) | FilterCriterion::FontColor(_) => self.color_rows.get(&i).is_some_and(|rows| rows.contains(&row)),
             // Icon criteria are retained from files but cannot be evaluated yet.
             FilterCriterion::Icon { .. } => !icon_uses_hidden || !sh.is_row_hidden(row),
         }
@@ -642,8 +686,8 @@ pub(crate) fn migrate_loaded_autofilters(wb: &mut Workbook) {
         }
         let unhide: Vec<u32> = if let Some(sh) = wb.sheet(si) {
             let after_specs = collect_sheet_filters(sh);
-            let old_prepared: Vec<_> = before_filters.iter().map(|(r, c)| PreparedFilter::new(sh, *r, c)).collect();
-            let new_prepared: Vec<_> = after_specs.iter().map(|(r, c)| PreparedFilter::new(sh, *r, c)).collect();
+            let old_prepared: Vec<_> = before_filters.iter().map(|(r, c)| PreparedFilter::new(wb, si, sh, *r, c)).collect();
+            let new_prepared: Vec<_> = after_specs.iter().map(|(r, c)| PreparedFilter::new(wb, si, sh, *r, c)).collect();
             sh.rows
                 .iter()
                 .filter(|(_, info)| info.hidden)
@@ -708,7 +752,7 @@ pub(crate) fn apply_filter(wb: &mut Workbook, sheet: usize) {
 /// Evaluates `criteria` over `af_range` on `sheet` and updates row visibility.
 fn apply_criteria_range(wb: &mut Workbook, sheet: usize, af_range: RangeRef, criteria: &[(u32, FilterCriterion)]) {
     let hide: Vec<(u32, bool)> = if let Some(sh) = wb.sheet(sheet) {
-        let prepared = PreparedFilter::new(sh, af_range, criteria);
+        let prepared = PreparedFilter::new(wb, sheet, sh, af_range, criteria);
         (prepared.range.start.row.saturating_add(1)..=prepared.range.end.row).map(|row| (row, !prepared.row_passes(wb, sh, row, false))).collect()
     } else {
         return;
@@ -842,7 +886,7 @@ fn column_filter_choices(wb: &Workbook, sheet: usize, col: u32, eligible_only: b
         Some((_, (_, FilterCriterion::Values { identities, .. }))) if !identities.is_empty() => Some(identities.as_slice()),
         _ => None,
     };
-    let prepared = PreparedFilter::new(sh, af.range, &af.criteria);
+    let prepared = PreparedFilter::new(wb, sheet, sh, af.range, &af.criteria);
     type ChoiceBucket = ((u8, i64, String), FilterChoice, (String, &'static str));
     let mut seen: std::collections::BTreeMap<Option<String>, ChoiceBucket> = std::collections::BTreeMap::new();
     // Imported end rows cannot add choices beyond the grid either.
