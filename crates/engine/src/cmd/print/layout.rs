@@ -121,7 +121,8 @@ pub fn print_range(sh: &Sheet) -> Option<RangeRef> {
     let mut grow = |a: &Anchor| {
         let x = sh.col_left(a.cell.col) + a.dx as f64;
         let y = sh.row_top(a.cell.row) + a.dy as f64;
-        let end = CellRef::new(sh.row_at(y + a.height.max(0.0) as f64), sh.col_at(x + a.width.max(0.0) as f64));
+        // An object that ends where a cell begins does not reach into it.
+        let end = CellRef::new(sh.row_at(y + (a.height - 1.0).max(0.0) as f64), sh.col_at(x + (a.width - 1.0).max(0.0) as f64));
         let ar = RangeRef::new(a.cell, end);
         r = Some(r.map_or(ar, |u| u.union(&ar)));
     };
