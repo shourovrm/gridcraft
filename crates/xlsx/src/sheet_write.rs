@@ -38,8 +38,10 @@ use parts::{
 };
 use rules::{cf_rule_xml, solid_bar_x14, validation_xml, x14_cf_rule_xml};
 
+/// Whole columns are written `A1:A1048576`: the file format's cell ranges have no `A:A`.
 fn sqref(ranges: &[RangeRef]) -> String {
-    ranges.iter().map(|r| r.a1()).collect::<Vec<_>>().join(" ")
+    let cells = |r: &RangeRef| if r.is_single() { r.start.a1() } else { format!("{}:{}", r.start.a1(), r.end.a1()) };
+    ranges.iter().map(cells).collect::<Vec<_>>().join(" ")
 }
 
 fn to_craft_cell_ref(c: CellRef) -> CraftCellRef {
