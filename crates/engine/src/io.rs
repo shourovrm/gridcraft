@@ -510,6 +510,14 @@ pub fn save_bytes(wb: &Workbook, path: &str) -> Result<Vec<u8>> {
     save_bytes_as(wb, path, kind)
 }
 
+/// [`save_bytes`] for an Excel workbook that only `password` opens. Errors never quote the password.
+pub fn save_bytes_with_password(wb: &Workbook, path: &str, password: &str) -> Result<Vec<u8>> {
+    if FileKind::from_path(path) != Some(FileKind::Xlsx) {
+        return Err(EngineError::Other("Only an Excel workbook (.xlsx, .xlsm) can be saved with a password.".into()));
+    }
+    gridcraft_xlsx::encrypt(&save_bytes(wb, path)?, password).map_err(EngineError::Other)
+}
+
 /// Encodes a workbook as `kind`, whatever `path`'s extension says.
 pub fn save_bytes_as(wb: &Workbook, path: &str, kind: FileKind) -> Result<Vec<u8>> {
     let sheet = wb.active_sheet();

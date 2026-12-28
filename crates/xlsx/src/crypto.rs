@@ -1,5 +1,5 @@
 //! Password-encrypted workbooks. Excel wraps the ordinary OOXML package in a compound file with
-//! two streams, `EncryptionInfo` and `EncryptedPackage`. `craft-offcrypto` reads them (Agile and
+//! two streams, `EncryptionInfo` and `EncryptedPackage`. `craft-offcrypto` writes Agile and reads both (Agile and
 //! Standard encryption; RC4, Extensible, certificate-only and rights-managed files are named as
 //! unsupported); this module keeps GridCraft's error type.
 
@@ -30,6 +30,11 @@ impl From<craft_offcrypto::Error> for DecryptError {
 /// The plain OOXML package (a zip) inside an encrypted workbook.
 pub fn decrypt(bytes: &[u8], password: &str) -> Result<Vec<u8>, DecryptError> {
     craft_offcrypto::decrypt(bytes, Some(password)).map_err(DecryptError::from)
+}
+
+/// An OOXML package wrapped so that only `password` opens it (Agile encryption, AES-256).
+pub fn encrypt(package: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    craft_offcrypto::encrypt(package, password).map_err(|e| e.to_string())
 }
 
 /// Whether the right password could decrypt this encrypted workbook, checked without one. An
